@@ -57,10 +57,11 @@ function harness(size=11){
   const stage={doc,root,list,savedRoot,workspace,entries,requests,detailReads:()=>requests.filter(x=>x.startsWith('/v1/research/results/')).length, assessments:(cat,detail)=>{catalogAssessment=cat;detailAssessment=detail;},rev:x=>{revision=x},hold:()=>{let release;gate=new Promise(r=>{release=r});return ()=>{gate=null;release();};},offline:x=>{offline=x}};
   const box=vm.createContext({AbortSignal,AbortController,fetch,document:doc,window:{addEventListener(){},removeEventListener(){}},ResizeObserver:class{observe(){}},MutationObserver:class{observe(){}},queueMicrotask,requestAnimationFrame:()=>1,cancelAnimationFrame(){},getComputedStyle:()=>({getPropertyValue:()=>''}),setTimeout:()=>1,clearTimeout(){},restoredControls:()=>({lo:0,hi:3,rangeId:'1M',cursorSource:'assetClose'}),createHistoryClient:()=>({}),createLatestLoader:()=>({}),sessionStorage:{setItem(){}},bars:dates.map((time,i)=>({time,open:String(19+i),high:String(22+i),low:String(17+i),close:String(20+i),price_status:'OBSERVED'})),list,savedRoot,workspace});
   const run=s=>vm.runInContext(s,box);stage.run=run;
+  stage.comparisons=[];box.comparisons=stage.comparisons;
   for(const file of ['chart-ui.js','research.js','research-ui.js','app.js'])run(fs.readFileSync(path.join(__dirname,'../src/polar/web',file),'utf8').replace(/\nif\(typeof module==='undefined'\)boot\(\);\nelse module.exports=\{loadSelection,boot\};\s*$/,'\n'));
   run(`keepScroll=fn=>fn(); renderRows=()=>{list.replaceChildren();renderMainResearch(list);}; renderAll=renderRows; syncToolbar=renderChart=drawMeasurement=loadExecutions=cancelGesture=()=>{};
     mainResearchClient=createResearchClient(fetch); view.bars=bars; historyContext={revision:{dataset_revision:'fiction'},instrument:{instrument_id:'fiction-ticker'}};
-    researchWorkspace=createResearchWorkspace({root:savedRoot,historyWorkspace:workspace,fetcher:fetch,onToggle(){}}); workspace.before(researchWorkspace.navigation);`);
+    researchWorkspace=createResearchWorkspace({root:savedRoot,historyWorkspace:workspace,fetcher:fetch,onToggle(){},onCompare:detail=>comparisons.push(detail)}); workspace.before(researchWorkspace.navigation);`);
   return stage;
 }
 function button(h,id){const node=h.doc.getElementById(id);assert.ok(node,id);return node;}
@@ -135,4 +136,34 @@ test('failed manual detail refresh preserves the record and removes the stale re
   h.offline(false);
   await h.run('researchWorkspace.refresh()');
   assert.equal(h.savedRoot.querySelector('.research-conclusion').textContent,'Point claim not supported');
+});
+
+test('pending automatic assessment refresh disables current and retained Compare actions',async()=>{
+  const h=harness(1);await h.run('loadMainResearch()');await button(h,'saved-workspace').onclick();
+  const previousCompare=button(h,'research-compare-main');
+  assert.equal(previousCompare.disabled,false);
+  h.run('initAutomaticResearch()');await until(()=>h.requests.filter(x=>x.endsWith('/revision')).length===2);
+  await new Promise(r=>setImmediate(r));
+
+  const reads=h.detailReads(),release=h.hold();
+  h.rev('b');h.assessments(denied,denied);
+  const poll=h.run('autoResearchWatcher.check()');
+  try{
+    await until(()=>h.detailReads()>reads);
+    assert.equal(h.savedRoot.dataset.renderedResult,h.entries[0].id);
+    assert.equal(h.savedRoot.querySelector('.research-conclusion').textContent,'Assessment unverified');
+    const pendingCompare=button(h,'research-compare-main');
+    assert.equal(pendingCompare.disabled,true);
+    previousCompare.onclick();
+    pendingCompare.onclick();
+    assert.equal(h.comparisons.length,0);
+  }finally{
+    release();
+    await poll;
+  }
+  assert.equal(h.savedRoot.querySelector('.research-conclusion').textContent,'Point claim not supported');
+  button(h,'research-compare-main').onclick();
+  assert.deepEqual(h.comparisons.map(detail=>detail.assessment.financial),['NOT_SUPPORTED']);
+  previousCompare.onclick();
+  assert.equal(h.comparisons.length,1);
 });
