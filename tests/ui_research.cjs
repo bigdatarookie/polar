@@ -76,6 +76,41 @@ test('main strategy discovery obtains one coherent real-detail page and no econo
  assert(urls.every(url=>url.startsWith('/v1/research/results')));
 });
 
+test('workspace loads summaries before any detail and shares a warm exact selection',async()=>{
+ const {researchLoadWorkspace,researchRowMetric}=require('../src/polar/web/research.js');
+ const a=fixture(),b=fixture('b'),urls=[];
+ for(const f of [a,b])f.item.summary={
+   strategy_label:f.detail.record.series[0].label,
+   row_metrics:{sharpe:{label:'Sharpe',unit:'ratio',point:ok('-0.005')},drawdown:null,annualized:null},
+ };
+ const catalog={...a.catalog,items:[a.item,b.item],total:2};
+ const fetcher=async url=>{urls.push(url);return {ok:true,json:async()=>url.includes('?')?catalog:a.detail};};
+ const main=createResearchClient(fetcher), saved=createResearchClient(fetcher);
+ const page=await researchLoadWorkspace(main);
+ assert.equal(page.items.length,2);
+ assert.deepEqual(page.details,[]);
+ assert.equal(researchRowMetric(page.items[0],'sharpe').display,'0.00');
+ assert.deepEqual(urls,['/v1/research/results?limit=10&offset=0']);
+ const [first,overlapping]=await Promise.all([main.detail(a.item),saved.detail(a.item)]);
+ assert.strictEqual(first,overlapping);
+ assert.strictEqual(await main.detail(a.item),first);
+ assert.deepEqual(urls,['/v1/research/results?limit=10&offset=0','/v1/research/results/'+a.item.result_id]);
+});
+
+test('a changed review bypasses warm detail and cannot match a later catalog review',async()=>{
+ const {researchDetailMatches}=require('../src/polar/web/research.js');
+ const {detail,item}=fixture(),urls=[];
+ let served=detail;
+ const client=createResearchClient(async url=>{urls.push(url);return {ok:true,json:async()=>served};});
+ const previous=await client.detail(item);
+ const updated={...item,assessment:{...item.assessment,financial:'NOT_SUPPORTED'}};
+ served={...detail,assessment:updated.assessment};
+ const exact=await client.detail(updated);
+ assert.equal(urls.length,2);
+ assert.equal(researchDetailMatches(updated,previous),false);
+ assert.equal(researchDetailMatches(updated,exact),true);
+});
+
 test('same ticker does not attribute synthetic or differently bound portfolios to raw history',()=>{
  const {researchHistoryCompatibility}=require('../src/polar/web/research.js');const f=fixture();
  f.detail.record.bindings={data_revision:'private-research-input',data_sha256:'a'.repeat(64)};

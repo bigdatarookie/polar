@@ -70,6 +70,9 @@ function createResearchWorkspace({root,historyWorkspace,fetcher,theme=()=> 'auto
       loading=false;error=null;render();
     }catch(e){loading=false;error=/^[A-Z0-9_]+$/.test(e.message)?e.message:'RESEARCH_API_UNAVAILABLE';if(!committed)render();else renderPending();}
   }
+  function prepareAutomaticDetail(snapshot){
+    return active&&!loading?researchRefreshSelectedDetail(client,snapshot.items,committed?.detail):null;
+  }
   function applyAutomaticSnapshot(snapshot){
     if(loading)return false;automaticSnapshot=snapshot;if(!committed)return true;
     const selection=committed.detail?.result_id||request.selection||snapshot.items[request.offset]?.result_id;
@@ -190,7 +193,7 @@ function createResearchWorkspace({root,historyWorkspace,fetcher,theme=()=> 'auto
   }
   const observer=new ResizeObserver(()=>{cancelAnimationFrame(renderFrame);renderFrame=requestAnimationFrame(renderChart);});observer.observe(root);
   const themeObserver=new MutationObserver(()=>{if(active)render();});themeObserver.observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});
-  open(false);return {navigation:nav,open,restoreDtb3,openResult:(id,offset=0)=>open(true,id,offset),refresh:()=>load(request.offset,request.selection),isActive:()=>active,isLoading:()=>loading,applyAutomaticSnapshot,setAutoError(value){if(autoError===value)return;autoError=value;renderPending();},reset(){client.cancel();committed=null;loading=false;error=null;automaticSnapshot=null;pinnedResultId=null;request={offset:0,selection:null};inspect=0;chartResult=null;chart?.clear();open(false);}};
+  open(false);return {navigation:nav,open,restoreDtb3,openResult:(id,offset=0)=>open(true,id,offset),refresh:()=>load(request.offset,request.selection),isActive:()=>active,isLoading:()=>loading,prepareAutomaticDetail,applyAutomaticSnapshot,setAutoError(value){if(autoError===value)return;autoError=value;renderPending();},reset(){client.cancel();committed=null;loading=false;error=null;automaticSnapshot=null;pinnedResultId=null;request={offset:0,selection:null};inspect=0;chartResult=null;chart?.clear();open(false);}};
 }
 
 if(typeof module!=='undefined')module.exports={researchTableScrollTarget};
