@@ -151,6 +151,8 @@ function createResearchRevisionWatcher({fetcher,prepare,commit,onStatus=()=>{},o
     if(!visible())return Promise.resolve();if(busy){again=true;return busy;}unschedule();const ownEpoch=epoch;controller=new AbortController();const signal=controller.signal,current=()=>visible()&&ownEpoch===epoch&&!signal.aborted;
     busy=(async()=>{try{
       const before=await read(signal);if(!current())return;if(before.revision===applied?.revision){researchRequire(before.result_count===applied.result_count&&before.assessment_count===applied.assessment_count,'RESEARCH_REVISION_IDENTITY_MISMATCH');report(null);return;}
+      // Preparation can invalidate visible evidence. Revalidate even if the old revision returns.
+      applied=null;
       const prepared=await prepare(current);if(!current()||!prepared)return;
       const after=await read(signal);if(!current())return;if(before.revision!==after.revision){again=true;return;}
       researchRequire(before.result_count===after.result_count&&before.assessment_count===after.assessment_count,'RESEARCH_REVISION_IDENTITY_MISMATCH');researchRequire(prepared.catalog?.total===after.result_count,'RESEARCH_REVISION_CATALOG_MISMATCH');

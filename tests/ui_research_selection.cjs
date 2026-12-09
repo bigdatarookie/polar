@@ -167,3 +167,24 @@ test('pending automatic assessment refresh disables current and retained Compare
   previousCompare.onclick();
   assert.equal(h.comparisons.length,1);
 });
+
+test('an abandoned refresh revalidates Saved if the revision returns to its previous value',async()=>{
+  const h=harness(1);await h.run('loadMainResearch()');await button(h,'saved-workspace').onclick();
+  h.run('initAutomaticResearch()');await until(()=>h.requests.filter(x=>x.endsWith('/revision')).length===2);
+  await new Promise(r=>setImmediate(r));
+
+  const reads=h.detailReads(),release=h.hold();
+  h.rev('b');h.assessments(denied,denied);
+  const poll=h.run('autoResearchWatcher.check()');
+  try{
+    await until(()=>h.detailReads()>reads);
+    assert.equal(button(h,'research-compare-main').disabled,true);
+    h.rev('a');h.assessments(allowed,allowed);
+  }finally{
+    release();
+    await poll;
+  }
+  await h.run('autoResearchWatcher.check()');
+  assert.equal(h.savedRoot.querySelector('.research-conclusion').textContent,'Supported within stated limits');
+  assert.equal(button(h,'research-compare-main').disabled,false);
+});
