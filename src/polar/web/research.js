@@ -112,7 +112,7 @@ function createResearchClient(fetcher){
     cache.delete(key);cache.set(key,entry);
     return entry.pending||entry.detail;
   }
-  return {detail:loadDetail,cancel(){serial++;controller?.abort();},async load(offset=0,selection=null,{includeDetails=false,selectionItem=null,catalogOnly=false}={}){
+  return {detail:loadDetail,cancel(){serial++;controller?.abort();},async load(offset=0,selection=null,{includeDetails=false,selectionItem=null,catalogOnly=false,onCatalog}={}){
     researchRequire(Number.isInteger(offset)&&offset>=0&&offset<=4096,'RESEARCH_PAGE_INVALID');
     const ticket=++serial;controller?.abort();const own=new AbortController();controller=own;
     async function read(url){
@@ -123,6 +123,7 @@ function createResearchClient(fetcher){
     }
     try{
       const catalog=validateResearchCatalog(await read('/v1/research/results?limit=10&offset='+offset),offset);if(ticket!==serial)return null;
+      onCatalog?.(catalog);
       const selected=selection?(catalog.items.find(i=>i.result_id===selection)||(selectionItem?.result_id===selection?selectionItem:null)):catalog.items[0];
       const currentItem=selected&&catalog.items.find(i=>i.result_id===selected.result_id);
       researchRequire(!selection||selected,'RESEARCH_SELECTION_NOT_ON_PAGE');

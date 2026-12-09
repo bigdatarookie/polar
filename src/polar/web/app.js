@@ -473,7 +473,9 @@ function commitAutomaticResearch(snapshot,current=()=>true){
     if(historyDisplayed())keepScroll(previous!==selectedMainResearch()?renderAll:renderRows);
   }
   const saved=snapshot.savedDetail;
-  researchWorkspace?.applyAutomaticSnapshot(saved?{...snapshot,details:[...snapshot.details,saved]}:snapshot);return true;
+  researchWorkspace?.applyAutomaticSnapshot(saved?{...snapshot,details:[...snapshot.details,saved]}:snapshot);
+  const mainWaiting=mainResearchSelection&&snapshot.items?.some(item=>item.result_id===mainResearchSelection)&&!selectedMainResearch();
+  return !mainWaiting&&!researchWorkspace?.needsAssessment?.();
 }
 function initAutomaticResearch(){
   autoResearchWatcher=createResearchRevisionWatcher({fetcher:fetch,prepare:async current=>{
