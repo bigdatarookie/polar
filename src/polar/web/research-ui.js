@@ -8,7 +8,7 @@ function researchTableScrollTarget(left,max,key,width){
 function createResearchWorkspace({root,historyWorkspace,fetcher,theme=()=> 'auto',setTheme,onToggle,onContext=()=>{},onCompare=()=>{}}){
   const client=createResearchClient(fetcher);
   let active=false,committed=null,loading=false,error=null,request={offset:0,selection:null},chart=null,inspect=0,renderFrame=0,chartResult=null,metricChoice=null;
-  let autoError=null,automaticSnapshot=null,pinnedResultId=null;
+  let autoError=null,automaticSnapshot=null,pinnedResultId=null,assessmentItem=null,assessmentInvalidated=false;
   const el=(tag,text,cls)=>{const node=document.createElement(tag);if(text!==undefined)node.textContent=text;if(cls)node.className=cls;return node;};
   const button=(label,action,id)=>{const node=el('button',label);node.type='button';if(id)node.id=id;node.onclick=action;return node;};
   const details=(label,body,id)=>{const d=el('details',undefined,'research-disclosure');if(id)d.id=id;d.append(el('summary',label),body);return d;};
@@ -17,6 +17,14 @@ function createResearchWorkspace({root,historyWorkspace,fetcher,theme=()=> 'auto
   const legStyle=(leg,index)=>{const c=style();return {color:leg.role==='STRATEGY'?c.action:leg.role==='BENCHMARK'?c.benchmark:[c.sma,c.up,c.muted][index%3],width:leg.role==='STRATEGY'?2.5:1.8,type:leg.role==='STRATEGY'?'solid':leg.role==='BENCHMARK'?[8,4]:[2+index,3]};};
   const valueLabel=(value,metricId)=>{if(value?.status!=='OK')return [value?.status||'UNAVAILABLE',value?.reason].filter(Boolean).join(' · ');const rounded=researchDecimalDisplay(value.value,2);return rounded==='0.00'&&/[1-9]/.test(value.value)&&!String(metricId||'').toLowerCase().includes('sharpe')?'≈0.00 (see exact)':rounded;};
   const assessmentText=researchAssessmentText;
+  const unverified='Assessment unverified · Refresh results to verify the current review.';
+  const currentAssessment=detail=>!assessmentInvalidated&&researchDetailMatches(assessmentItem,detail);
+  const needsAssessment=()=>active&&!!assessmentItem&&!currentAssessment(committed?.detail);
+  function comparisonButton(detail,label){
+    const compare=button(label,()=>{if(currentAssessment(detail))onCompare(detail);},'research-compare-main');
+    compare.disabled=!currentAssessment(detail);
+    return compare;
+  }
   const nav=el('nav',undefined,'research-navigation');nav.setAttribute('aria-label','Workspace view');
   const priceButton=button('Price history',()=>open(false),'price-workspace'),savedButton=button('Saved research',()=>open(true),'saved-workspace');nav.append(priceButton,savedButton);
   root.className='research-workspace';root.hidden=true;root.setAttribute('aria-label','Saved research results');
@@ -46,7 +54,20 @@ function createResearchWorkspace({root,historyWorkspace,fetcher,theme=()=> 'auto
   const inspector=el('div',undefined,'research-inspector');inspector.append(pointLabel,pointInput,pointSummary,pointDetails);
   const content=el('section',undefined,'research-content');content.id='research-content';content.setAttribute('aria-label','Result metrics, costs, limitations and provenance');
   plot.append(metricLabel,legend,canvas,chartNote);const exactSamples=details('Inspect exact supplied NAV & ledger samples',inspector);content.append(exactSamples);main.append(intro,content);root.append(aside,main);
-  function open(show,selection=null,offset=0){active=show;root.hidden=!show;historyWorkspace.hidden=show;priceButton.setAttribute('aria-pressed',String(!show));savedButton.setAttribute('aria-pressed',String(show));onToggle(show);if(show){if(selection)return load(offset,selection);else if(!committed&&!loading)return load(offset);else{render();requestAnimationFrame(renderChart);}}else{client.cancel();loading=false;}}
+  function open(show,selection=null,offset=0){
+    active=show;root.hidden=!show;historyWorkspace.hidden=show;priceButton.setAttribute('aria-pressed',String(!show));savedButton.setAttribute('aria-pressed',String(show));onToggle(show);
+    if(!show){client.cancel();loading=false;return;}
+    if(selection||!committed&&!loading)return load(offset,selection);
+    render();
+    if(!loading&&needsAssessment())return revalidateAssessment();
+  }
+  async function revalidateAssessment(){
+    const previous=committed?.detail,item=assessmentItem;
+    const next=await researchRefreshSelectedDetail(client,[item],previous);
+    if(next&&active&&!loading&&committed?.detail===previous&&assessmentItem===item){
+      committed={...committed,detail:next};error=null;withResearchDOMState(root,render);
+    }
+  }
   async function restoreDtb3(context){
     const saved=dtb3ReturnContext(context,location.href);if(!saved)return open(true);
     setTheme(saved.theme);await open(true,saved.result_id,saved.offset);
@@ -65,19 +86,42 @@ function createResearchWorkspace({root,historyWorkspace,fetcher,theme=()=> 'auto
   }
   async function load(offset=0,selection=null){
     if(!Number.isInteger(offset))return;request={offset,selection};loading=true;error=null;if(!committed)render();else renderPending();
-    try{const next=await client.load(offset,selection,{selectionItem:automaticSnapshot?.items.find(item=>item.result_id===selection)});if(!next)return;
-      const same=committed?.detail?.result_id===next.detail?.result_id;committed=next;if(!same){inspect=0;metricChoice=null;main.scrollTop=0;root.scrollTop=0;}
+    try{const next=await client.load(offset,selection,{
+      selectionItem:automaticSnapshot?.items.find(item=>item.result_id===selection),
+      onCatalog(catalog){
+        const previous=committed?.detail;
+        const item=catalog.items.find(row=>row.result_id===previous?.result_id);
+        if(item){assessmentItem=item;if(!currentAssessment(previous))withResearchDOMState(root,render);}
+      },
+    });if(!next)return;
+      const same=committed?.detail?.result_id===next.detail?.result_id;
+      const id=next.detail?.result_id;
+      assessmentItem=next.catalog.items.find(item=>item.result_id===id)||automaticSnapshot?.items.find(item=>item.result_id===id)||next.detail;
+      assessmentInvalidated=false;
+      committed=next;if(!same){inspect=0;metricChoice=null;main.scrollTop=0;root.scrollTop=0;}
       loading=false;error=null;render();
     }catch(e){loading=false;error=/^[A-Z0-9_]+$/.test(e.message)?e.message:'RESEARCH_API_UNAVAILABLE';if(!committed)render();else renderPending();}
+  }
+  function prepareAutomaticDetail(snapshot){
+    if(loading||!committed?.detail)return null;
+    const previous=committed.detail;
+    const item=snapshot.items.find(row=>row.result_id===previous.result_id);
+    if(currentAssessment(previous)&&!researchDetailMatches(item,previous)){
+      // A mismatch can revoke the displayed review now. Restoring it requires the revision fence.
+      assessmentInvalidated=true;
+      if(active)withResearchDOMState(root,render);
+    }
+    return active?researchRefreshSelectedDetail(client,snapshot.items,previous):null;
   }
   function applyAutomaticSnapshot(snapshot){
     if(loading)return false;automaticSnapshot=snapshot;if(!committed)return true;
     const selection=committed.detail?.result_id||request.selection||snapshot.items[request.offset]?.result_id;
-    const next=researchSnapshotPage(snapshot,request.offset,selection);
-    // A removed selection remains the last coherent visible detail; never silently substitute another result.
-    if(!next.detail&&committed.detail)next.detail=committed.detail;
+    const wasCurrent=currentAssessment(committed.detail);
+    const next=researchSnapshotPage(snapshot,request.offset,selection,committed.detail);
+    assessmentItem=snapshot.items.find(item=>item.result_id===next.detail?.result_id)||null;
+    assessmentInvalidated=false;
     const signature=value=>JSON.stringify([value.catalog,value.detail?.result_id,value.detail?.assessment]);
-    if(signature(next)===signature(committed))return true;
+    if(signature(next)===signature(committed)&&wasCurrent===currentAssessment(next.detail))return true;
     pinnedResultId=root.contains(document.activeElement)?document.activeElement?.closest?.('[data-result-id]')?.dataset.resultId||null:null;
     committed=next;error=null;if(active)withResearchDOMState(root,render);return true;
   }
@@ -90,7 +134,8 @@ function createResearchWorkspace({root,historyWorkspace,fetcher,theme=()=> 'auto
     for(const item of visibleItems){
       const option=el('option',item.question.label);option.value=item.result_id;option.selected=item.result_id===detail?.result_id;picker.append(option);
       const b=button('',()=>load(committed.catalog.offset,item.result_id));b.className='research-result';b.dataset.resultId=item.result_id;b.setAttribute('aria-pressed',String(item.result_id===detail?.result_id));
-      b.append(el('b',item.question.label),el('small',researchFinancialLabel(item.assessment)+(item.result_id===pinnedResultId&&!committed.catalog.items.includes(item)?' · Focused result retained outside this page':'')));list.append(b);
+      const label=item.result_id===detail?.result_id&&!currentAssessment(detail)?unverified:researchFinancialLabel(item.assessment);
+      b.append(el('b',item.question.label),el('small',label+(item.result_id===pinnedResultId&&!committed.catalog.items.includes(item)?' · Focused result retained outside this page':'')));list.append(b);
     }
     if(committed&&!committed.catalog.items.length)list.append(el('p','No persisted results are available. No demonstration result is substituted.','research-muted'));
     picker.disabled=!committed?.catalog.items.length;pagination.hidden=!committed||committed.catalog.total<=10;
@@ -99,9 +144,10 @@ function createResearchWorkspace({root,historyWorkspace,fetcher,theme=()=> 'auto
     if(!detail){intro.append(el('h1','Saved research'),el('p',error?'The result service is unavailable. Use Retry results to try again.':loading?'Loading a complete saved result. No demonstration values are substituted.':committed?'No saved research results. Persisted results will appear here when available.':'Choose a persisted research question to inspect supplied strategy and benchmark results.'));plot.hidden=true;return;}
     const r=detail.record;if(researchIsDescription(r)){renderDescription(detail,previous);return;}plot.hidden=false;
     const phase=researchPhase(r),primary=r.series.find(s=>s.role==='STRATEGY'),benchmark=r.series.find(s=>s.id===r.primary_benchmark_id);
-    const conclusion=detail.assessment.financial==='NOT_SUPPORTED'?'Point claim not supported':detail.assessment.financial==='INDETERMINATE'?'Diagnostic evidence · no final point conclusion':detail.assessment.financial==='SUPPORTED_WITH_LIMITS'?'Supported within stated limits':'Awaiting independent financial review';
-    intro.append(el('p',phase+' / '+r.grid[0].slice(0,10)+' — '+r.grid.at(-1).slice(0,10),'research-eyebrow'),el('h1',r.question.label),el('p',r.question.summary),el('p',conclusion,'research-conclusion'),el('p',assessmentText(detail.assessment),'research-assessment'));
-    const compare=button('Compare on main chart',()=>onCompare(detail),'research-compare-main');intro.append(compare);
+    const verified=currentAssessment(detail);
+    const conclusion=!verified?'Assessment unverified':detail.assessment.financial==='NOT_SUPPORTED'?'Point claim not supported':detail.assessment.financial==='INDETERMINATE'?'Diagnostic evidence · no final point conclusion':detail.assessment.financial==='SUPPORTED_WITH_LIMITS'?'Supported within stated limits':'Awaiting independent financial review';
+    intro.append(el('p',phase+' / '+r.grid[0].slice(0,10)+' — '+r.grid.at(-1).slice(0,10),'research-eyebrow'),el('h1',r.question.label),el('p',r.question.summary),el('p',conclusion,'research-conclusion'),el('p',verified?assessmentText(detail.assessment):unverified,'research-assessment'));
+    intro.append(comparisonButton(detail,'Compare on main chart'));
     const identity=el('details',undefined,'research-identity');identity.append(el('summary','Result identity · '+r.question.id),el('code',detail.result_id),el('code','Content SHA-256 '+detail.content_sha256));const jsonLink=el('a','Open the exact saved record JSON');jsonLink.href='/v1/research/results/'+encodeURIComponent(detail.result_id);jsonLink.target='_blank';jsonLink.rel='noopener';identity.append(jsonLink);intro.append(identity);
     intro.append(el('p',r.basis.currency+' nominal NAV · '+r.basis.frequency+' · UTC sample grid · '+r.basis.wealth_basis+' · '+r.basis.cost_basis,'research-basis'));
     r.series.forEach((leg,i)=>{const label=el('span',undefined,'research-leg'),line=el('i'),stroke=legStyle(leg,i);line.style.background=strokeBackground(stroke);line.style.height=stroke.width+'px';line.setAttribute('aria-hidden','true');label.append(line,el('b',leg.label),el('small',leg.role+(leg.id===r.primary_benchmark_id?' · PRIMARY':'')));legend.append(label);});
@@ -127,17 +173,17 @@ function createResearchWorkspace({root,historyWorkspace,fetcher,theme=()=> 'auto
     for(const limit of r.limitations){const p=el('p');p.append(el('b',limit.code+' · '+limit.scope),el('span',limit.text));limits.append(p);}content.append(limits);
     const basis=el('dl');for(const key of ['currency','frequency','timezone','wealth_basis','cost_basis','cash_basis','risk_free_basis'])definition(basis,key.replaceAll('_',' '),r.basis[key]);content.append(details('Basis and assumptions',basis));
     const bindings=el('dl');for(const key of ['protocol_id','protocol_sha256','data_revision','data_sha256','code_revision','evaluator_revision','runtime_id','producer_id','candidate_id','experiment_id'])definition(bindings,key.replaceAll('_',' '),r.bindings[key]);for(const source of r.provenance)definition(bindings,'Provenance · '+source.role,source.id+' · '+source.sha256);content.append(details('Protocol, data and code bindings',bindings));
-    const reviews=el('div');reviews.append(el('p',assessmentText(detail.assessment)));
-    for(const review of detail.assessment.reviews){const dl=el('dl');for(const key of ['scope','verdict','evidence_status','reason','scope_description','reviewer_id','recorded_at','result_id','content_sha256'])definition(dl,key,review[key]);definition(dl,'Review provenance',researchReviewProvenanceLabel(review));if(review.provenance_status==='VERIFIED_NATIVE_DECISION'){for(const key of ['decision_ref','validator_session','claimed_generation','claim_transition','terminal_transition','identity_provenance','decision_sha256'])definition(dl,'Native '+key.replaceAll('_',' '),review.native_provenance[key]);const ref=review.native_provenance.assessment_reference;definition(dl,'Native assessment reference',ref?.role+' · '+ref?.id+' · '+ref?.sha256);}definition(dl,'Reference',review.reference?.role+' · '+review.reference?.id+' · '+review.reference?.sha256);reviews.append(dl);}
-    if(!detail.assessment.reviews.length)reviews.append(el('p','No independent review has been recorded for this exact result.'));content.append(details('Assessments · exact content and provenance',reviews));
+    const reviews=el('div');reviews.append(el('p',verified?assessmentText(detail.assessment):unverified));
+    for(const review of verified?detail.assessment.reviews:[]){const dl=el('dl');for(const key of ['scope','verdict','evidence_status','reason','scope_description','reviewer_id','recorded_at','result_id','content_sha256'])definition(dl,key,review[key]);definition(dl,'Review provenance',researchReviewProvenanceLabel(review));if(review.provenance_status==='VERIFIED_NATIVE_DECISION'){for(const key of ['decision_ref','validator_session','claimed_generation','claim_transition','terminal_transition','identity_provenance','decision_sha256'])definition(dl,'Native '+key.replaceAll('_',' '),review.native_provenance[key]);const ref=review.native_provenance.assessment_reference;definition(dl,'Native assessment reference',ref?.role+' · '+ref?.id+' · '+ref?.sha256);}definition(dl,'Reference',review.reference?.role+' · '+review.reference?.id+' · '+review.reference?.sha256);reviews.append(dl);}
+    if(verified&&!detail.assessment.reviews.length)reviews.append(el('p','No independent review has been recorded for this exact result.'));content.append(details('Assessments · exact content and provenance',reviews));
     content.append(exactSamples);const metricOptions=r.metrics.filter(m=>/return.*after.cost|net_total_return|sharpe|max_drawdown|annual_vol|total_cost_usd/i.test(m.id));metricPicker.replaceChildren();for(const m of metricOptions.length?metricOptions:[r.metrics[0]]){const option=el('option',m.label+' · '+m.unit);option.value=m.id;metricPicker.append(option);}if(![...metricPicker.options].some(o=>o.value===metricChoice))metricChoice=metricPicker.options[0]?.value;metricPicker.value=metricChoice;
     root.dataset.renderedResult=detail.result_id;[...root.querySelectorAll('details')].forEach((d,i)=>{d.open=previous[i]===true;});
     pointInput.max=String(r.grid.length-1);inspect=Math.min(inspect,r.grid.length-1);pointInput.value=String(inspect);renderPoint();requestAnimationFrame(renderChart);
   }
   function renderDescription(detail,previous){
-    const r=detail.record;plot.hidden=true;chart?.clear();chartResult=null;
-    intro.append(el('p','PROSPECTIVE DESCRIPTIVE · '+r.evidence_level,'research-eyebrow'),el('h1',r.question.label),el('p',r.question.summary),el('p',r.financial_claim,'research-conclusion'),el('p',assessmentText(detail.assessment),'research-assessment'));
-    intro.append(button('Select on main workspace',()=>onCompare(detail),'research-compare-main'));
+    const r=detail.record,verified=currentAssessment(detail);plot.hidden=true;chart?.clear();chartResult=null;
+    intro.append(el('p','PROSPECTIVE DESCRIPTIVE · '+r.evidence_level,'research-eyebrow'),el('h1',r.question.label),el('p',r.question.summary),el('p',r.financial_claim,'research-conclusion'),el('p',verified?assessmentText(detail.assessment):unverified,'research-assessment'));
+    intro.append(comparisonButton(detail,'Select on main workspace'));
     const identity=el('details',undefined,'research-identity');identity.append(el('summary','Result identity · '+r.question.id),el('code',detail.result_id),el('code','Content SHA-256 '+detail.content_sha256));intro.append(identity);
     const applicability=el('section',undefined,'research-interpretation');applicability.append(el('h2','What this result represents'),el('p','Prospective descriptive observations. Investor metrics, portfolio series and orders: NOT APPLICABLE.'),el('p',r.point_interpretation));content.append(applicability);
     const observations=el('section',undefined,'research-findings');observations.append(el('h2','Producer observations'),el('p','These supplied statuses describe the observations; they are separate from independent assessment and financial merit.','research-muted'));
@@ -145,7 +191,7 @@ function createResearchWorkspace({root,historyWorkspace,fetcher,theme=()=> 'auto
     const limits=el('section',undefined,'research-limits');limits.append(el('h2','Limitations'));for(const l of r.limitations){const p=el('p');p.append(el('b',l.code+' · '+l.scope),el('span',l.text));limits.append(p);}content.append(limits);
     const criteria=el('section');criteria.append(el('h2','Supplied criteria'));for(const c of r.criteria)criteria.append(el('p',c.status+' · '+c.description+(c.reason?' · '+c.reason:'')));if(!r.criteria.length)criteria.append(el('p','No criteria supplied.'));content.append(criteria);
     const bindings=el('dl');for(const key of RESEARCH_DESCRIPTION_BINDINGS)definition(bindings,key.replaceAll('_',' '),r.bindings[key]===null?'UNKNOWN':r.bindings[key]);for(const p of r.provenance)definition(bindings,'Source · '+p.role,p.id+' · '+p.sha256);content.append(details('Protocol, data, configuration and source bindings',bindings));
-    const reviews=el('div');reviews.append(el('p',assessmentText(detail.assessment)));for(const review of detail.assessment.reviews){const dl=el('dl');for(const key of ['scope','verdict','evidence_status','reason','scope_description','reviewer_id','recorded_at','result_id','content_sha256'])definition(dl,key,review[key]);definition(dl,'Review provenance',researchReviewProvenanceLabel(review));if(review.provenance_status==='VERIFIED_NATIVE_DECISION'){for(const key of ['decision_ref','validator_session','claimed_generation','claim_transition','terminal_transition','identity_provenance','decision_sha256'])definition(dl,'Native '+key.replaceAll('_',' '),review.native_provenance[key]);const ref=review.native_provenance.assessment_reference;definition(dl,'Native assessment reference',ref?.role+' · '+ref?.id+' · '+ref?.sha256);}definition(dl,'Reference',review.reference?.role+' · '+review.reference?.id+' · '+review.reference?.sha256);reviews.append(dl);}if(!detail.assessment.reviews.length)reviews.append(el('p','NOT_REVIEWED · no independent review recorded for this exact result.'));content.append(details('Assessments · exact content and provenance',reviews));
+    const reviews=el('div');reviews.append(el('p',verified?assessmentText(detail.assessment):unverified));for(const review of verified?detail.assessment.reviews:[]){const dl=el('dl');for(const key of ['scope','verdict','evidence_status','reason','scope_description','reviewer_id','recorded_at','result_id','content_sha256'])definition(dl,key,review[key]);definition(dl,'Review provenance',researchReviewProvenanceLabel(review));if(review.provenance_status==='VERIFIED_NATIVE_DECISION'){for(const key of ['decision_ref','validator_session','claimed_generation','claim_transition','terminal_transition','identity_provenance','decision_sha256'])definition(dl,'Native '+key.replaceAll('_',' '),review.native_provenance[key]);const ref=review.native_provenance.assessment_reference;definition(dl,'Native assessment reference',ref?.role+' · '+ref?.id+' · '+ref?.sha256);}definition(dl,'Reference',review.reference?.role+' · '+review.reference?.id+' · '+review.reference?.sha256);reviews.append(dl);}if(verified&&!detail.assessment.reviews.length)reviews.append(el('p','NOT_REVIEWED · no independent review recorded for this exact result.'));content.append(details('Assessments · exact content and provenance',reviews));
     root.dataset.renderedResult=detail.result_id;[...root.querySelectorAll('details')].forEach((d,i)=>{d.open=previous[i]===true;});
   }
   function renderValuesTable(parent,title,rows,legs,metrics){
@@ -190,7 +236,7 @@ function createResearchWorkspace({root,historyWorkspace,fetcher,theme=()=> 'auto
   }
   const observer=new ResizeObserver(()=>{cancelAnimationFrame(renderFrame);renderFrame=requestAnimationFrame(renderChart);});observer.observe(root);
   const themeObserver=new MutationObserver(()=>{if(active)render();});themeObserver.observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});
-  open(false);return {navigation:nav,open,restoreDtb3,openResult:(id,offset=0)=>open(true,id,offset),refresh:()=>load(request.offset,request.selection),isActive:()=>active,isLoading:()=>loading,applyAutomaticSnapshot,setAutoError(value){if(autoError===value)return;autoError=value;renderPending();},reset(){client.cancel();committed=null;loading=false;error=null;automaticSnapshot=null;pinnedResultId=null;request={offset:0,selection:null};inspect=0;chartResult=null;chart?.clear();open(false);}};
+  open(false);return {navigation:nav,open,restoreDtb3,openResult:(id,offset=0)=>open(true,id,offset),refresh:()=>load(request.offset,request.selection),isActive:()=>active,isLoading:()=>loading,needsAssessment,prepareAutomaticDetail,applyAutomaticSnapshot,setAutoError(value){if(autoError===value)return;autoError=value;renderPending();},reset(){client.cancel();committed=null;loading=false;error=null;automaticSnapshot=null;pinnedResultId=null;assessmentItem=null;assessmentInvalidated=false;request={offset:0,selection:null};inspect=0;chartResult=null;chart?.clear();open(false);}};
 }
 
 if(typeof module!=='undefined')module.exports={researchTableScrollTarget};

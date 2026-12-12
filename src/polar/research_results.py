@@ -536,6 +536,26 @@ class ResearchResults(HistoryStore):
                 "revision": sha(canonical({"results": results, "reviews": reviews})),
                 "result_count": len(results), "assessment_count": len(reviews)}
 
+    @staticmethod
+    def _catalog_summary(record):
+        # Exact producer-supplied display points, not computed metrics or eligibility.
+        aliases = {
+            "sharpe": ("sharpe_252_rf0", "net_sharpe", "sharpe"),
+            "drawdown": ("max_drawdown",),
+            "annualized": ("adjusted_reference_cagr_after_costs", "price_cagr_after_costs",
+                           "net_cagr_act36525", "annualized_return", "cagr"),
+        }
+        strategy = next((leg for leg in record.get("series", []) if leg["role"] == "STRATEGY"), None)
+        metrics = {metric["id"]: metric for metric in record.get("metrics", [])}
+        points = dict.fromkeys(aliases)
+        if strategy:
+            for key, ids in aliases.items():
+                metric = next((metrics[mid] for mid in ids if mid in metrics), None)
+                if metric:
+                    points[key] = {"label": metric["label"], "unit": metric["unit"],
+                                   "point": metric["values"][strategy["id"]]}
+        return {"strategy_label": strategy["label"] if strategy else None, "row_metrics": points}
+
     def catalog(self, limit=10, offset=0):
         if type(limit) is not int or type(offset) is not int or not 1 <= limit <= 10 or not 0 <= offset <= 4096:
             raise ResearchError("RESEARCH_INVALID_PAGE", 422)
@@ -561,7 +581,7 @@ class ResearchResults(HistoryStore):
                           "result_schema_version": record["schema_version"],
                           "question": record["question"], "bindings": record["bindings"],
                           "basis": record["basis"], "evidence_level": record["evidence_level"],
-                          "assessment": detail["assessment"]})
+                          "assessment": detail["assessment"], "summary": self._catalog_summary(record)})
         return {"schema_version": "polar.research-catalog/1", "items": items,
                 "limit": limit, "offset": offset, "total": len(names),
                 "next_offset": offset + limit if offset + limit < len(names) else None}

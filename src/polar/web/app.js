@@ -13,7 +13,7 @@ let dataset = null, detail = null, view = emptyView(), catalog = [], runRows = [
 let researchWorkspace=null;
 let mainResearchClient=null,mainResearch={page:null,loading:false,error:null,offset:0},mainResearchSelection=null;
 let mainResearchFlow=0,autoResearchError=null,autoResearchWatcher=null,mainRefreshPinnedId=null;
-const autoResearchClient=createResearchClient((...args)=>fetch(...args));
+const autoResearchClient=createResearchClient(fetch);
 let mainSelectionFlow=0,comparisonAnchor=null;
 let referenceSelection={asset:false,benchmark:false},realModeReturn=null;
 let mainMetricSort={key:null,direction:'desc'};
@@ -465,16 +465,29 @@ function updateAutoResearchDiagnostic(error){
 }
 function commitAutomaticResearch(snapshot,current=()=>true){
   if(!current()||mainResearch.loading||researchWorkspace?.isLoading())return false;
-  const changed=!mainResearch.page||researchSnapshotSignature(snapshot)!==researchSnapshotSignature(mainResearch.page);
+  const changed=!!snapshot.mainDetail||!mainResearch.page||researchSnapshotSignature(snapshot)!==researchSnapshotSignature(mainResearch.page);
   if(changed){const focused=document.activeElement?.closest?.('.main-strategy-row');mainRefreshPinnedId=focused?.dataset.resultId||null;
-    mainResearch.page=snapshot;mainResearch.error=null;const selected=snapshot.details.find(d=>d.result_id===mainResearchSelection);if(selected)mainResearch.chosen=selected;
-    // Only list/assessment content changes: leave chart, tape, sample, controls and measurement untouched.
-    if(historyDisplayed())keepScroll(renderRows);
+    const previous=selectedMainResearch();
+    mainResearch.page=snapshot;mainResearch.error=null;
+    mainResearch.chosen=matchingMainResearch(snapshot,mainResearchSelection,snapshot.mainDetail||previous);
+    if(historyDisplayed())keepScroll(previous!==selectedMainResearch()?renderAll:renderRows);
   }
-  researchWorkspace?.applyAutomaticSnapshot(snapshot);return true;
+  const saved=snapshot.savedDetail;
+  researchWorkspace?.applyAutomaticSnapshot(saved?{...snapshot,details:[...snapshot.details,saved]}:snapshot);
+  const mainWaiting=mainResearchSelection&&snapshot.items?.some(item=>item.result_id===mainResearchSelection)&&!selectedMainResearch();
+  return !mainWaiting&&!researchWorkspace?.needsAssessment?.();
 }
 function initAutomaticResearch(){
-  autoResearchWatcher=createResearchRevisionWatcher({fetcher:fetch,prepare:current=>mainResearch.loading||researchWorkspace?.isLoading()?null:researchLoadAll(autoResearchClient,current),commit:commitAutomaticResearch,onStatus:updateAutoResearchDiagnostic,onCancel:()=>autoResearchClient.cancel()});autoResearchWatcher.start();
+  autoResearchWatcher=createResearchRevisionWatcher({fetcher:fetch,prepare:async current=>{
+    if(mainResearch.loading||researchWorkspace?.isLoading())return null;
+    const snapshot=await researchLoadWorkspace(autoResearchClient,current);
+    if(!snapshot||!current())return null;
+    const [mainDetail,savedDetail]=await Promise.all([
+      researchRefreshSelectedDetail(autoResearchClient,snapshot.items,selectedMainResearch(),mainResearchSelection),
+      researchWorkspace?.prepareAutomaticDetail?.(snapshot),
+    ]);
+    return current()?{...snapshot,mainDetail,savedDetail}:null;
+  },commit:commitAutomaticResearch,onStatus:updateAutoResearchDiagnostic,onCancel:()=>autoResearchClient.cancel()});autoResearchWatcher.start();
   $('#strategy-list').addEventListener('focusout',()=>queueMicrotask(()=>{if(mainRefreshPinnedId&&document.activeElement?.closest?.('.main-strategy-row')?.dataset.resultId!==mainRefreshPinnedId){mainRefreshPinnedId=null;if(historyDisplayed())keepScroll(renderRows);}}));
 }
 function showMainResearchPage(offset){const id=document.activeElement?.id;mainResearch.offset=offset;keepScroll(renderRows);if(['runs-prev','runs-next'].includes(id)&&document.getElementById(id)?.disabled)document.getElementById(id==='runs-next'?'runs-prev':'runs-next')?.focus({preventScroll:true});}
@@ -482,12 +495,33 @@ async function loadMainResearch(offset=mainResearch.offset){
   if(!mainResearchClient)return;const request=++mainResearchFlow;
   mainResearch.loading=true;mainResearch.error=null;mainResearch.offset=offset;if(historyDisplayed())keepScroll(renderRows);
   try{
-    const page=await researchLoadProgressive(mainResearchClient,()=>request===mainResearchFlow,snapshot=>{mainResearch.page=snapshot;if(historyDisplayed())keepScroll(renderRows);},snapshot=>{mainResearch.page=snapshot;if(historyDisplayed())keepScroll(renderRows);});if(!page)return;mainResearch.offset=Math.min(offset,Math.max(0,Math.floor((page.catalog.total-1)/10)*10));
-    mainResearch.page=page;mainResearch.loading=false;if(mainResearchSelection&&executions.resultId!==mainResearchSelection)loadExecutions();mainResearch.error=null;if(!page.catalog.total){mainResearchSelection=null;mainResearch.chosen=null;comparisonCache=null;state.measurement=null;state.cursorSource='assetClose';}
+    const current=()=>request===mainResearchFlow;
+    const page=await researchLoadWorkspace(mainResearchClient,current);
+    if(!page)return;
+    mainResearch.offset=Math.min(offset,Math.max(0,Math.floor((page.catalog.total-1)/10)*10));
+    const id=mainResearchSelection, intent=mainSelectionFlow, previous=selectedMainResearch();
+    mainResearch.chosen=matchingMainResearch(page,id,previous);mainResearch.page=page;
+    if(historyDisplayed())keepScroll(previous!==selectedMainResearch()?renderAll:renderRows);
+    const item=page.items.find(row=>row.result_id===id);
+    if(item&&!mainResearch.chosen){
+      const saved=await mainResearchClient.detail(item);
+      if(!current())return;
+      if(intent===mainSelectionFlow&&mainResearchSelection===id){
+        researchRequire(researchDetailMatches(item,saved),'RESEARCH_ASSESSMENT_CHANGED');
+        mainResearch.chosen=saved;
+      }
+    }
+    mainResearch.loading=false;if(mainResearchSelection&&executions.resultId!==mainResearchSelection)loadExecutions();mainResearch.error=null;if(!page.catalog.total){mainResearchSelection=null;mainResearch.chosen=null;comparisonCache=null;state.measurement=null;state.cursorSource='assetClose';}
   }catch(error){if(request!==mainResearchFlow)return;mainResearch.loading=false;mainResearch.error=/^[A-Z0-9_]+$/.test(error.message)?error.message:'RESEARCH_API_UNAVAILABLE';}
   if(historyDisplayed())keepScroll(()=>{renderRows();syncToolbar();renderChart();drawMeasurement();});
 }
-function selectedMainResearch(){return mainResearch.page?.details?.find(d=>d.result_id===mainResearchSelection)||(mainResearch.chosen?.result_id===mainResearchSelection?mainResearch.chosen:null);}
+function matchingMainResearch(page,id,detail){
+  if(!id)return null;
+  const item=page?.items?.find(row=>row.result_id===id);
+  const saved=[detail,page?.details?.find(row=>row.result_id===id)].find(row=>row?.record&&row.result_id===id&&(!page?.items||researchDetailMatches(item,row)));
+  return saved||null;
+}
+function selectedMainResearch(){return matchingMainResearch(mainResearch.page,mainResearchSelection,mainResearch.chosen);}
 function getMainComparison(){
   const saved=selectedMainResearch();if(!historyDisplayed()||!saved||!researchHasPortfolio(saved))return null;
   if(comparisonCache?.bars!==view.bars||comparisonCache?.saved!==saved){const anchorKey=[saved.result_id,saved.content_sha256,historyContext?.revision?.dataset_revision,historyContext?.instrument?.instrument_id].join("|");const model=researchComparison(saved,view.bars,comparisonAnchor?.key===anchorKey?comparisonAnchor:null);if(model.usable)comparisonAnchor={key:anchorKey,baselineDate:model.baselineDate,priceBase:model.priceBase,strategyBase:model.strategyBase,benchmarkBase:model.benchmarkBase};model.historySummary=researchHistoryCompatibility(saved,historyContext);comparisonCache={bars:view.bars,saved,model};}
@@ -495,15 +529,17 @@ function getMainComparison(){
 }
 function priceDisplayValue(value){const model=getMainComparison();return model?.usable?researchNormalize(value,model.priceBase):numberOrNull(value);}
 async function selectMainResearch(id,fit=true,preserveSameResult=false){
-  if(id&&!mainResearch.page?.details?.some(d=>d.result_id===id)&&mainResearch.chosen?.result_id!==id){
+  let saved=matchingMainResearch(mainResearch.page,id,mainResearch.chosen);
+  if(id&&!saved){
     const item=mainResearch.page?.items?.find(i=>i.result_id===id),intent=++mainSelectionFlow;if(!item)return;
     tell('Loading selected saved portfolio · current chart retained.');
-    try{const saved=await mainResearchClient.detail(item);if(intent!==mainSelectionFlow)return;const actual=mainResearch.page?.items?.find(i=>i.result_id===id);if(!actual||actual.content_sha256!==saved.content_sha256)return;mainResearch.chosen=saved;}catch(error){if(intent===mainSelectionFlow)tell('Selected saved portfolio unavailable · '+error.message);return;}
+    try{saved=await mainResearchClient.detail(item);if(intent!==mainSelectionFlow)return;const actual=mainResearch.page?.items?.find(i=>i.result_id===id);researchRequire(researchDetailMatches(actual,saved),'RESEARCH_ASSESSMENT_CHANGED');}catch(error){if(intent===mainSelectionFlow)tell('Selected saved portfolio unavailable · '+error.message);return;}
   }else mainSelectionFlow++;
+  mainResearch.chosen=saved;
 
   // Returning from the same immutable research result is navigation, not a new strategy selection.
   if(preserveSameResult&&id===mainResearchSelection){comparisonCache=null;keepScroll(renderAll);saveWorkspace();return;}
-  mainResearch.chosen=mainResearch.page?.details?.find(d=>d.result_id===id)||mainResearch.chosen;mainResearchSelection=id;comparisonCache=null;comparisonAnchor=null;state.measurement=null;state.cursorSource='assetClose';cancelGesture();
+  mainResearchSelection=id;comparisonCache=null;comparisonAnchor=null;state.measurement=null;state.cursorSource='assetClose';cancelGesture();
   if(fit&&historyContext?.loadedWindow&&selectedMainResearch()?.record?.grid?.length){const grid=selectedMainResearch().record.grid,window=historyWindow(historyContext,'Custom',{}, {start:grid[0].slice(0,10),end_exclusive:historyDayAfter(grid.at(-1).slice(0,10))});if(!historyWindowContains(historyContext.loadedWindow,window)){await loadHistorySelection({...currentHistoryRequest(),seriesOnly:true,selectWindow:true,rangeId:'Custom',window});if(id!==mainResearchSelection)return;}}
   const model=getMainComparison();if(fit&&model?.usable){viewportVersion++;state.lo=model.first;state.hi=model.last;state.rangeId='Custom';state.cursor=state.inspect=state.lo;}
   selectedExecutionId=null;executionQuery='';executionDayChoice='';loadExecutions();keepScroll(renderAll);saveWorkspace();tell(model?.usable?'Saved strategy and benchmark compared on Index100. Portfolio is not attributed to this asset.':model?.reason||(researchIsDescription(selectedMainResearch()?.record)?'Descriptive result selected · portfolio metrics, NAV and orders are not applicable.':'Select stored history to compare.'));
@@ -551,18 +587,18 @@ function renderMainResearch(list){
   const page=mainResearch.page;$$('.list-heading h2 span').forEach(el=>el.textContent=page?page.catalog.total+' saved results':'Saved research');$('.list-heading p').textContent='';$('.list-heading p').hidden=true;
   const status=element('p',mainResearch.loading?'Updating saved strategies · current comparison retained.':mainResearch.error?'Saved strategy update failed · '+mainResearch.error:autoResearchError?'Automatic updates unavailable · '+autoResearchError+'. Manual Refresh remains available.':mainRefreshPinnedId?'Focused strategy retained while the catalog updates.':page?.catalog.total?'Choose a strategy · rows select the main chart':'No saved research records available.','panel-note');status.id='main-research-status';status.hidden=!mainResearch.loading&&!mainResearch.error&&!autoResearchError&&!mainRefreshPinnedId&&!!page?.catalog.total;status.setAttribute('role','status');list.append(status);
   $('#sort-label').replaceChildren();$('#sort-label').hidden=true;
-  if(page&&mainResearch.loading)status.textContent='Saved strategies available · loading supplied metrics '+page.details.length+' / '+page.catalog.total+'. Exact global sort applies when complete.';
   let head=$('#main-strategy-head');if(!head){head=element('div',undefined,'main-strategy-head');head.id='main-strategy-head';list.before(head);}head.hidden=false;head.replaceChildren();
   head.append(element('span','State'),element('span','Strategy'));
   for(const [key,label] of [['sharpe','Sharpe'],['drawdown','Drawdown'],['annualized','Annualized']]){
     const button=element('button',label+(mainMetricSort.key===key?(mainMetricSort.direction==='asc'?' ↑':' ↓'):''));button.id='main-sort-'+key;button.setAttribute('aria-label',label+': '+(mainMetricSort.key===key?mainMetricSort.direction+'ending. Reverse sort':'sort descending')+' across all results');button.setAttribute('aria-pressed',String(mainMetricSort.key===key));button.onclick=()=>{mainMetricSort={key,direction:mainMetricSort.key===key&&mainMetricSort.direction==='desc'?'asc':'desc'};keepScroll(renderRows);saveWorkspace();};head.append(button);
   }
   head.append(element('span','Info'));
-  const complete=page&&page.details.length===page.catalog.total,discovered=(page?.items||[]).map(item=>page.details.find(d=>d.result_id===item.result_id)||{...item,pending:true});
-  const displayRows=(complete?researchSortRows(page.details,mainMetricSort.key,mainMetricSort.direction):discovered).slice(mainResearch.offset,mainResearch.offset+10),pinned=page?.details.find(d=>d.result_id===mainRefreshPinnedId);if(pinned&&!displayRows.includes(pinned))displayRows.push(pinned);
+  const detailsById=new Map((page?.details||[]).map(saved=>[saved.result_id,saved]));
+  const rows=(page?.items||page?.catalog.items||[]).map(item=>item.summary?item:detailsById.get(item.result_id)||item);
+  const displayRows=researchSortRows(rows,mainMetricSort.key,mainMetricSort.direction).slice(mainResearch.offset,mainResearch.offset+10),pinned=rows.find(d=>d.result_id===mainRefreshPinnedId);if(pinned&&!displayRows.includes(pinned))displayRows.push(pinned);
   for(const saved of displayRows){
-    const r=saved.record||{question:saved.question,series:[],basis:saved.basis},row=element('article',undefined,'main-strategy-row');row.dataset.resultId=saved.result_id;row.setAttribute('role','listitem');row.dataset.selected=String(saved.result_id===mainResearchSelection);
-    const choose=element('button',undefined,'main-strategy-select');choose.dataset.compareResult=saved.result_id;choose.id='main-compare-'+saved.result_id;choose.setAttribute('aria-pressed',String(saved.result_id===mainResearchSelection));choose.setAttribute('aria-label',(researchIsDescription(r)?'Select ':'Compare ')+r.question.label);choose.title=r.question.label;choose.append(element('b',researchReadable(r.series?.find(leg=>leg.role==='STRATEGY')?.label||r.question.label)),element('small',researchPhase(r)));choose.onclick=()=>selectMainResearch(saved.result_id);
+    const r=saved.record||{question:saved.question,series:[],basis:saved.basis,schema_version:saved.result_schema_version},row=element('article',undefined,'main-strategy-row');row.dataset.resultId=saved.result_id;row.setAttribute('role','listitem');row.dataset.selected=String(saved.result_id===mainResearchSelection);
+    const choose=element('button',undefined,'main-strategy-select');choose.dataset.compareResult=saved.result_id;choose.id='main-compare-'+saved.result_id;choose.setAttribute('aria-pressed',String(saved.result_id===mainResearchSelection));choose.setAttribute('aria-label',(researchIsDescription(r)?'Select ':'Compare ')+r.question.label);choose.title=r.question.label;choose.append(element('b',researchReadable(saved.summary?.strategy_label||r.series?.find(leg=>leg.role==='STRATEGY')?.label||r.question.label)),element('small',researchPhase(r)));choose.onclick=()=>selectMainResearch(saved.result_id);
     const verdict=element('span',researchFinancialLabel(saved.assessment),'main-strategy-verdict');
     const open=element('button','ⓘ','main-strategy-info');open.dataset.openResearch=saved.result_id;open.id='main-research-open-'+saved.result_id;open.setAttribute('aria-label','Read research: '+r.question.label);open.onclick=()=>{mainResearchReturnFocus=open.id;researchWorkspace?.openResult(saved.result_id,page.offsets[saved.result_id]??0);};choose.append(verdict);row.append(element('span',saved.result_id===mainResearchSelection?'Active':'—','main-strategy-state'),choose);for(const key of ['sharpe','drawdown','annualized']){const metric=saved.pending?{display:'Loading',label:key,available:false,reason:'Supplied record pending'}:researchRowMetric(saved,key),cell=element('span',metric.display,'main-metric');cell.dataset.metric=key;cell.title=metric.label+' · '+(metric.available?metric.value+' '+metric.unit:metric.reason);if(!metric.available)cell.classList.add('unavailable');row.append(cell);}row.append(open);list.append(row);
   }

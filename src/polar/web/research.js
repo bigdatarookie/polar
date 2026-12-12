@@ -3,6 +3,7 @@
 const RESEARCH_DECIMAL=/^-?(?:0|[1-9][0-9]{0,255})(?:\.[0-9]{1,4096})?$/;
 const RESEARCH_ID=/^research-([a-f0-9]{64})$/;
 function researchRequire(ok,code='RESEARCH_RESPONSE_INVALID'){if(!ok)throw new Error(code);}
+function researchSameEvidence(x,y){return x===y||!!x&&!!y&&typeof x==='object'&&typeof y==='object'&&Array.isArray(x)===Array.isArray(y)&&Object.keys(x).length===Object.keys(y).length&&Object.keys(x).every(k=>Object.hasOwn(y,k)&&researchSameEvidence(x[k],y[k]));}
 function researchValue(v){return !!v&&['OK','UNAVAILABLE','INVALID','NOT_APPLICABLE','NOT_RUN'].includes(v.status)&&(v.status==='OK'?typeof v.value==='string'&&RESEARCH_DECIMAL.test(v.value)&&v.reason===null:v.value===null&&typeof v.reason==='string'&&v.reason.length>0);}
 function researchIdentity(item){researchRequire(RESEARCH_ID.test(item?.result_id)&&item.result_id.slice(9)===item.content_sha256,'RESEARCH_IDENTITY_MISMATCH');}
 function researchReviewProvenanceLabel(review){
@@ -18,7 +19,7 @@ function researchAssessment(a,resultId,hash,bindings){
   const dimensions={technical:['NOT_REVIEWED','PASS','FAIL','HOLD'],product:['NOT_REVIEWED','PASS','FAIL','HOLD'],financial:['NOT_REVIEWED','SUPPORTED_WITH_LIMITS','NOT_SUPPORTED','INDETERMINATE']};
   researchRequire(a&&Object.entries(dimensions).every(([key,values])=>values.includes(a[key]))&&Array.isArray(a.reviews),'RESEARCH_ASSESSMENT_INVALID');
   researchRequire(a.financial_evidence&&['NOT_RUN','INVALID','INSUFFICIENT_EVIDENCE','ASSESSED_WITH_LIMITS'].includes(a.financial_evidence.status)&&(a.financial_evidence.reason===null||typeof a.financial_evidence.reason==='string'),'RESEARCH_ASSESSMENT_INVALID');
-  const same=(x,y)=>x===y||!!x&&!!y&&typeof x==='object'&&typeof y==='object'&&Object.keys(x).length===Object.keys(y).length&&Object.keys(x).every(k=>Object.hasOwn(y,k)&&same(x[k],y[k]));
+  const same=researchSameEvidence;
   for(const review of a.reviews){
     researchRequire(review.schema_version==='polar.research-review/1'&&review.result_id===resultId&&review.content_sha256===hash,'RESEARCH_REVIEW_IDENTITY_MISMATCH');
     researchRequire(review.provenance_status===undefined||['LEGACY_EXTERNAL_UNKNOWN','VERIFIED_NATIVE_DECISION'].includes(review.provenance_status),'RESEARCH_REVIEW_PROVENANCE_INVALID');
@@ -72,11 +73,46 @@ function validateResearchDetail(body,expected){
 }
 function validateResearchCatalog(body,offset){
   researchRequire(body?.schema_version==='polar.research-catalog/1'&&Array.isArray(body.items)&&body.items.length<=10&&body.offset===offset&&body.limit===10&&Number.isInteger(body.total)&&body.total>=body.items.length&&(!body.items.length||body.total>=offset+body.items.length)&&(body.next_offset===null||body.next_offset===offset+body.items.length&&body.next_offset>offset&&body.next_offset<=4096),'RESEARCH_CATALOG_INVALID');
-  const seen=new Set();for(const item of body.items){researchIdentity(item);researchRequire(!seen.has(item.result_id)&&typeof item.question?.label==='string'&&typeof item.question?.summary==='string'&&item.bindings&&item.basis,'RESEARCH_CATALOG_INVALID');researchRequire(item.result_schema_version===undefined||['polar.research-result/1','polar.research-description/1'].includes(item.result_schema_version),'RESEARCH_RESULT_SCHEMA_INVALID');seen.add(item.result_id);researchAssessment(item.assessment,item.result_id,item.content_sha256,item.bindings);}return body;
+  const seen=new Set();for(const item of body.items){researchIdentity(item);researchRequire(!seen.has(item.result_id)&&typeof item.question?.label==='string'&&typeof item.question?.summary==='string'&&item.bindings&&item.basis,'RESEARCH_CATALOG_INVALID');researchRequire(item.result_schema_version===undefined||['polar.research-result/1','polar.research-description/1'].includes(item.result_schema_version),'RESEARCH_RESULT_SCHEMA_INVALID');seen.add(item.result_id);researchAssessment(item.assessment,item.result_id,item.content_sha256,item.bindings);
+    if(item.summary!==undefined){
+      const s=item.summary,keys=['sharpe','drawdown','annualized'];
+      researchRequire(s&&(s.strategy_label===null||typeof s.strategy_label==='string')&&s.row_metrics&&keys.every(key=>{
+        const metric=s.row_metrics[key];return metric===null||metric&&typeof metric.label==='string'&&typeof metric.unit==='string'&&researchValue(metric.point);
+      }),'RESEARCH_CATALOG_SUMMARY_INVALID');
+    }
+  }return body;
 }
+// Share validated detail envelopes, never substitute a caller's possibly stale assessment.
+const researchDetailCaches=new WeakMap();
 function createResearchClient(fetcher){
   let serial=0,controller;
-  return {async detail(item){const response=await fetcher('/v1/research/results/'+encodeURIComponent(item.result_id),{cache:'no-store',credentials:'same-origin'});if(!response.ok)throw Error('RESEARCH_HTTP_'+response.status);return validateResearchDetail(await response.json(),item);},cancel(){serial++;controller?.abort();},async load(offset=0,selection=null,{includeDetails=false,selectionItem=null,catalogOnly=false}={}){
+  if(!researchDetailCaches.has(fetcher))researchDetailCaches.set(fetcher,{cache:new Map()});
+  const {cache}=researchDetailCaches.get(fetcher);
+  // In-flight entries stay shared. Only the three newest settled payloads are retained.
+  function trimDetails(){
+    const settled=[...cache].filter(([,entry])=>!entry.pending);
+    for(const [key] of settled.slice(0,Math.max(0,settled.length-3)))cache.delete(key);
+  }
+  async function loadDetail(item,force=false){
+    researchIdentity(item);
+    const key=item.content_sha256;
+    let entry=cache.get(key);
+    if(!entry?.pending&&(force||!entry?.detail||!researchSameEvidence(entry.detail.assessment,item.assessment))){
+      entry={detail:entry?.detail,pending:null};
+      const current=entry;
+      current.pending=(async()=>{
+        // A view may cancel its own catalog/navigation, not a shared detail read.
+        const response=await fetcher('/v1/research/results/'+encodeURIComponent(item.result_id),{cache:'no-store',credentials:'same-origin',signal:AbortSignal.timeout(30000)});
+        let body;try{body=await response.json();}catch{throw Error('RESEARCH_RESPONSE_INVALID');}
+        if(!response.ok){const code=body?.code||body?.detail?.code;throw Error(typeof code==='string'&&/^[A-Z0-9_]+$/.test(code)?code:'RESEARCH_HTTP_'+response.status);}
+        current.detail=validateResearchDetail(body,item);
+        return current.detail;
+      })().finally(()=>{current.pending=null;trimDetails();});
+    }
+    cache.delete(key);cache.set(key,entry);
+    return entry.pending||entry.detail;
+  }
+  return {detail:loadDetail,cancel(){serial++;controller?.abort();},async load(offset=0,selection=null,{includeDetails=false,selectionItem=null,catalogOnly=false,onCatalog}={}){
     researchRequire(Number.isInteger(offset)&&offset>=0&&offset<=4096,'RESEARCH_PAGE_INVALID');
     const ticket=++serial;controller?.abort();const own=new AbortController();controller=own;
     async function read(url){
@@ -87,11 +123,14 @@ function createResearchClient(fetcher){
     }
     try{
       const catalog=validateResearchCatalog(await read('/v1/research/results?limit=10&offset='+offset),offset);if(ticket!==serial)return null;
+      onCatalog?.(catalog);
       const selected=selection?(catalog.items.find(i=>i.result_id===selection)||(selectionItem?.result_id===selection?selectionItem:null)):catalog.items[0];
+      const currentItem=selected&&catalog.items.find(i=>i.result_id===selected.result_id);
       researchRequire(!selection||selected,'RESEARCH_SELECTION_NOT_ON_PAGE');
       const details=includeDetails?[]:null;
       if(includeDetails)for(const item of catalog.items){if(ticket!==serial)return null;details.push(validateResearchDetail(await read('/v1/research/results/'+encodeURIComponent(item.result_id)),item));}
-      const detail=!catalogOnly&&selected?(details?details.find(d=>d.result_id===selected.result_id):validateResearchDetail(await read('/v1/research/results/'+encodeURIComponent(selected.result_id)),selected)):null;
+      // An off-page navigation pin identifies immutable content, not the current assessment.
+      const detail=!catalogOnly&&selected?((currentItem&&details)?details.find(d=>d.result_id===selected.result_id):await loadDetail(selected,!currentItem)):null;
       if(ticket!==serial)return null;return {catalog,detail,...(includeDetails?{details}:{} )};
     }catch(error){if(ticket!==serial)return null;throw error;}
   }};
@@ -112,6 +151,8 @@ function createResearchRevisionWatcher({fetcher,prepare,commit,onStatus=()=>{},o
     if(!visible())return Promise.resolve();if(busy){again=true;return busy;}unschedule();const ownEpoch=epoch;controller=new AbortController();const signal=controller.signal,current=()=>visible()&&ownEpoch===epoch&&!signal.aborted;
     busy=(async()=>{try{
       const before=await read(signal);if(!current())return;if(before.revision===applied?.revision){researchRequire(before.result_count===applied.result_count&&before.assessment_count===applied.assessment_count,'RESEARCH_REVISION_IDENTITY_MISMATCH');report(null);return;}
+      // Preparation can invalidate visible evidence. Revalidate even if the old revision returns.
+      applied=null;
       const prepared=await prepare(current);if(!current()||!prepared)return;
       const after=await read(signal);if(!current())return;if(before.revision!==after.revision){again=true;return;}
       researchRequire(before.result_count===after.result_count&&before.assessment_count===after.assessment_count,'RESEARCH_REVISION_IDENTITY_MISMATCH');researchRequire(prepared.catalog?.total===after.result_count,'RESEARCH_REVISION_CATALOG_MISMATCH');
@@ -142,10 +183,21 @@ function withResearchDOMState(root,render){
   for(const saved of scroll){const node=resolve(saved.path);if(node){node.scrollTop=saved.top;node.scrollLeft=saved.left;}}
   return result;
 }
-function researchSnapshotSignature(snapshot){return JSON.stringify([snapshot.catalog.total,(snapshot.items||snapshot.catalog.items).map(item=>[item.result_id,item.content_sha256,item.assessment])]);}
-function researchSnapshotPage(snapshot,offset,selection){
-  const items=(snapshot.items||snapshot.catalog.items).slice(offset,offset+10),detail=snapshot.details.find(d=>d.result_id===selection)||null;
+function researchSnapshotSignature(snapshot){return JSON.stringify([snapshot.catalog.total,(snapshot.items||snapshot.catalog.items).map(item=>[item.result_id,item.content_sha256,item.assessment,item.summary])]);}
+function researchDetailMatches(item,detail){return !!item&&!!detail&&item.result_id===detail.result_id&&item.content_sha256===detail.content_sha256&&researchSameEvidence(item.assessment,detail.assessment);}
+function researchSnapshotPage(snapshot,offset,selection,previous=null){
+  const all=snapshot.items||snapshot.catalog.items,items=all.slice(offset,offset+10),item=all.find(i=>i.result_id===selection);
+  const detail=snapshot.details?.find(d=>d.result_id===selection&&(!item||researchDetailMatches(item,d)))
+    ||(previous?.result_id===selection?previous:null);
   return {catalog:{...snapshot.catalog,offset,items,next_offset:offset+items.length<snapshot.catalog.total?offset+items.length:null},detail};
+}
+async function researchRefreshSelectedDetail(client,items,previous,selection=previous?.result_id){
+  const item=items.find(row=>row.result_id===selection);
+  if(!item||researchDetailMatches(item,previous))return null;
+  try{
+    const detail=await client.detail(item);
+    return researchDetailMatches(item,detail)?detail:null;
+  }catch{return null;} // Leave the last exact record intact; a summary cannot replace its assessment.
 }
 // Applicability only; typed result validation and review trust remain server-contract concerns.
 function researchHasPortfolio(detail){
@@ -199,13 +251,31 @@ async function researchLoadAll(client,isCurrent=()=>true){
   }while(offset!==null);
   researchRequire(details.length===first.catalog.total,'RESEARCH_CATALOG_CHANGED');return {catalog:first.catalog,details,offsets,items};
 }
-// Metadata discovery precedes full immutable records. Metrics remain pending until the complete set is supplied.
-async function researchLoadProgressive(client,isCurrent,onCatalog,onProgress){
+// Catalog discovery never reads grid, ledger or NAV detail over the wire.
+async function researchLoadSummaries(client,isCurrent=()=>true){
  let first=null,offset=0;const items=[],offsets={},seen=new Set();
  do{const page=await client.load(offset,null,{catalogOnly:true});if(!page||!isCurrent())return null;if(!first)first=page;researchRequire(page.catalog.total===first.catalog.total,'RESEARCH_CATALOG_CHANGED');for(const item of page.catalog.items){researchRequire(!seen.has(item.result_id),'RESEARCH_CATALOG_CHANGED');seen.add(item.result_id);items.push(item);offsets[item.result_id]=offset;}offset=page.catalog.next_offset;}while(offset!==null);
- researchRequire(items.length===first.catalog.total,'RESEARCH_CATALOG_CHANGED');const snapshot={catalog:first.catalog,items,offsets,details:[]};onCatalog(snapshot);
- for(const item of items){const detail=await client.detail(item);if(!isCurrent())return null;snapshot.details.push(detail);onProgress(snapshot);}
+ researchRequire(items.length===first.catalog.total,'RESEARCH_CATALOG_CHANGED');return {catalog:first.catalog,items,offsets,details:[]};
+}
+// Metadata discovery precedes full immutable records. Metrics remain pending until the complete set is supplied.
+async function researchLoadProgressive(client,isCurrent,onCatalog,onProgress){
+ const snapshot=await researchLoadSummaries(client,isCurrent);
+ if(!snapshot)return null;
+ onCatalog(snapshot);
+ for(const item of snapshot.items){const detail=await client.detail(item);if(!isCurrent())return null;snapshot.details.push(detail);onProgress(snapshot);}
  return snapshot;
+}
+async function researchLoadWorkspace(client,isCurrent=()=>true){
+  const snapshot=await researchLoadSummaries(client,isCurrent);
+  if(!snapshot)return null;
+  // Older catalogs do not supply row metrics. Fetch only records missing a summary.
+  for(const item of snapshot.items.filter(row=>!row.summary)){
+    const detail=await client.detail(item);
+    if(!isCurrent())return null;
+    researchRequire(researchDetailMatches(item,detail),'RESEARCH_ASSESSMENT_CHANGED');
+    snapshot.details.push(detail);
+  }
+  return snapshot;
 }
 // Saved execution reader. Exact quantities/nanoseconds stay strings; no inferred fills.
 function executionScaledToken(value,places){if(typeof value!=='string'||!/^\d+$/.test(value))return null;const digits=value.padStart(places+1,'0');return digits.slice(0,-places)+'.'+digits.slice(-places);}
@@ -243,10 +313,11 @@ function createResearchExecutionClient(fetcher){let ticket=0,controller;return {
 // Supplied full-period strategy metrics: display conversion only, never recompute finance.
 const RESEARCH_ROW_METRICS={sharpe:['sharpe_252_rf0','net_sharpe','sharpe'],drawdown:['max_drawdown'],annualized:['adjusted_reference_cagr_after_costs','price_cagr_after_costs','net_cagr_act36525','annualized_return','cagr']};
 function researchRowMetric(detail,key){
-  if(!researchHasPortfolio(detail))return {available:false,value:null,display:'Not applicable',label:key,reason:'This result supplies no portfolio metric',unit:null};
-  const leg=detail.record.series.find(s=>s.role==='STRATEGY');
-  const metric=RESEARCH_ROW_METRICS[key]?.map(id=>detail.record.metrics.find(m=>m.id===id)).find(Boolean);
-  const point=metric?.values[leg?.id],unit=key==='sharpe'?'ratio':'fraction';
+  if(detail.result_schema_version==='polar.research-description/1'||(detail.record&&!researchHasPortfolio(detail)))return {available:false,value:null,display:'Not applicable',label:key,reason:'This result supplies no portfolio metric',unit:null};
+  if(!detail.record&&!detail.summary)return {available:false,value:null,display:'Unavailable',label:key,reason:'Saved catalog summary unavailable',unit:null};
+  const leg=detail.record?.series.find(s=>s.role==='STRATEGY');
+  const metric=detail.record?RESEARCH_ROW_METRICS[key]?.map(id=>detail.record.metrics.find(m=>m.id===id)).find(Boolean):detail.summary.row_metrics[key];
+  const point=detail.record?metric?.values[leg?.id]:metric?.point,unit=key==='sharpe'?'ratio':'fraction';
   const available=metric?.unit===unit&&point?.status==='OK'&&RESEARCH_DECIMAL.test(point.value);
   let display='Unavailable';
   if(available){let token=point.value;if(unit==='fraction'){
@@ -287,4 +358,4 @@ function researchComparison(detail,bars,anchor=null){
 }
 function researchReadable(value){return String(value||'Not supplied').replaceAll('_',' ').replace(/\s+/g,' ').trim();}
 function researchPhase(record){if(researchIsDescription(record))return 'Prospective descriptive';return record.question.label.match(/\b(?:FINAL|VALIDATION|TRAIN|TEST|DEVELOPMENT)\b/)?.[0]||'Saved interval';}
-if(typeof module!=='undefined')module.exports={RESEARCH_DESCRIPTION_BINDINGS,researchFinancialLabel,researchAssessmentText,researchReviewProvenanceLabel,researchIsDescription,validateResearchDescription,researchHasPortfolio,researchLoadProgressive,validateResearchRevision,createResearchRevisionWatcher,withResearchDOMState,researchSnapshotSignature,researchSnapshotPage,createResearchClient,validateResearchDetail,validateResearchCatalog,researchValue,researchPlotValue,researchDecimalDisplay,executionDateGroups,researchLoadAllExecutions,executionScaledToken,validateResearchExecutions,createResearchExecutionClient,researchLoadAll,researchRowMetric,researchDecimalCompare,researchSortRows,researchHistoryCompatibility,researchNormalize,researchComparison,researchReadable,researchPhase};
+if(typeof module!=='undefined')module.exports={RESEARCH_DESCRIPTION_BINDINGS,researchFinancialLabel,researchAssessmentText,researchReviewProvenanceLabel,researchIsDescription,validateResearchDescription,researchHasPortfolio,researchLoadProgressive,researchLoadSummaries,researchLoadWorkspace,researchDetailMatches,validateResearchRevision,createResearchRevisionWatcher,withResearchDOMState,researchSnapshotSignature,researchSnapshotPage,createResearchClient,validateResearchDetail,validateResearchCatalog,researchValue,researchPlotValue,researchDecimalDisplay,executionDateGroups,researchLoadAllExecutions,executionScaledToken,validateResearchExecutions,createResearchExecutionClient,researchLoadAll,researchRowMetric,researchDecimalCompare,researchSortRows,researchHistoryCompatibility,researchNormalize,researchComparison,researchReadable,researchPhase};
